@@ -14,6 +14,13 @@ RTTI_BEGIN_CLASS_NO_DEFAULT_CONSTRUCTOR(nap::audio::AudioDeviceSettingsGui)
 		RTTI_CONSTRUCTOR(nap::Core&)
 		RTTI_PROPERTY("ShowInputs", &nap::audio::AudioDeviceSettingsGui::mShowInputs, nap::rtti::EPropertyMetaData::Default)
 		RTTI_PROPERTY("ShowCPULoad", &nap::audio::AudioDeviceSettingsGui::mShowCPULoad, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("SettingsFile", &nap::audio::AudioDeviceSettingsGui::mSettingsFile, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("SettingsName", &nap::audio::AudioDeviceSettingsGui::mSettingsName, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("HostApiSetting", &nap::audio::AudioDeviceSettingsGui::mHostApiSetting, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("InputDeviceSetting", &nap::audio::AudioDeviceSettingsGui::mInputDeviceSetting, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("OutputDeviceSetting", &nap::audio::AudioDeviceSettingsGui::mOutputDeviceSetting, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("BufferSizeSetting", &nap::audio::AudioDeviceSettingsGui::mBufferSizeSetting, nap::rtti::EPropertyMetaData::Default)
+		RTTI_PROPERTY("SampleRateSetting", &nap::audio::AudioDeviceSettingsGui::mSampleRateSetting, nap::rtti::EPropertyMetaData::Default)
 RTTI_END_CLASS
 
 namespace nap
@@ -30,20 +37,40 @@ namespace nap
 		}
 
 
+		static std::string sanitizeDeviceName(const std::string& deviceName)
+		{
+			auto names = utility::splitString(deviceName, ':');
+			std::string trimmedName;
+			assert(names.size() > 0);
+			if (names.size() > 1)
+				trimmedName = names.back();
+			else
+				trimmedName = deviceName;
+			utility::trim(trimmedName);
+			return trimmedName;
+		}
+
+
 		AudioDeviceSettingsGui::AudioDeviceSettingsGui(Core& core)
 		{
-			mAudioService = core.getService<PortAudioService>();
+			mAudioService = core.getService<RtAudioService>();
 			mGuiService = core.getService<IMGuiService>();
 		}
 
 
 		bool AudioDeviceSettingsGui::init(utility::ErrorState &errorState)
 		{
-			mDriverSelection = mAudioService->getCurrentHostApiIndex();
-			pollAvailableDevices(mDrivers);
+			// Init drivers (those are precompiled so this is a one-off
+			auto& apis = mAudioService->getHostApis();
+			for (int i = 0; i < apis.size(); ++i)
+			{
+				DriverInfo driver;
+				driver.mName = RtAudio::getApiDisplayName(apis[i]);
+				driver.mApi = apis[i];
+				mDrivers.emplace_back(driver);
+			}
 
 			// Close the audio stream
-			auto settings = mAudioService->getDeviceSettings();
 			if (mAudioService->isOpened())
 			{
 				if (mAudioService->isActive())
@@ -56,14 +83,41 @@ namespace nap
 				assert(result == true);
 			}
 
-			updateSupportedSampleRates(); // Call this while audio stream is stopped and closed.
+			mAudioService->availableDevicesChanged.connect(mAvailableDevicesChangedSlot);
+
+			auto settings = mAudioService->getDeviceSettings();
+			if (mSettingsFile != nullptr)
+			{
+				mSettingGroup = mSettingsFile->getRoot().getOrCreateGroup(mSettingsName);
+				readFromSettings(settings);
+			}
 
 			// Restart the audio stream
 			if (mAudioService->openStream(settings, errorState))
 				mAudioService->start(errorState);
 
+			for (int i = 0; i < mDrivers.size(); ++i)
+				if (mDrivers[i].mApi == mAudioService->getCurrentHostApi())
+					mDriverSelection = i;
+
+			pollAvailableDevices(mDrivers);
+
+			auto& driver = mDrivers[mDriverSelection];
+			for (auto i = 0; i < driver.mInputDevices.size(); ++i)
+				if (driver.mInputDevices[i].mID == mAudioService->getCurrentInputDeviceId())
+					mInputDeviceSelection = i;
+			for (auto i = 0; i < driver.mOutputDevices.size(); ++i)
+				if (driver.mOutputDevices[i].mID == mAudioService->getCurrentOutputDeviceId())
+					mOutputDeviceSelection = i;
+
 			mBufferSizeIndex = getIndexOf(mAudioService->getCurrentBufferSize(), mBufferSizes);
+			updateSupportedSampleRates();
 			mSupportedSampleRateIndex = getIndexOf(int(mAudioService->getNodeManager().getSampleRate()), mSupportedSampleRates);
+
+			if (mSettingGroup != nullptr)
+				writeToSettings();
+
+			mErrorMessage = errorState.toString();
 
 			return true;
 		}
@@ -71,7 +125,6 @@ namespace nap
 
 		void AudioDeviceSettingsGui::drawGui(bool showInputs, bool showOutputs)
 		{
-			utility::ErrorState error_state;
 			bool change = false;
 			auto settings = mAudioService->getDeviceSettings();
 
@@ -102,17 +155,20 @@ namespace nap
 					mBufferSizeIndex = getIndexOf(mAudioService->getCurrentBufferSize(), mBufferSizes);
 					if (mBufferSizeIndex < 0)
 						mBufferSizeIndex = 0;
+
+					mAudioService->selectApi(mDrivers[mDriverSelection].mApi);
+					pollAvailableDevices(mDrivers);
 				}
 
 				assert(mDriverSelection < mDrivers.size());
 				
 				// Combo box with all input devices for the chosen driver
 				if (showInputs)
-					change = drawInputComboBox(error_state) | change;
+					change = drawInputComboBox() | change;
 
 				// Combo box with all output devices for the chosen driver
 				if (showOutputs)
-					change = drawOutputComboBox(error_state) | change;
+					change = drawOutputComboBox() | change;
 
 				// Combo box for sample rate and buffersize
 				if (!mSupportedSampleRates.empty())
@@ -122,7 +178,11 @@ namespace nap
 			
 			// A change in settings has occurred, close (& open) audio stream
 			if (change)
+			{
+				utility::ErrorState error_state;
 				restartAudioDevice(error_state);
+				mErrorMessage = error_state.toString();
+			}
 		}
 		
 		
@@ -130,8 +190,13 @@ namespace nap
 		{
 			utility::ErrorState error_state;
 			
-			if (drawOutputComboBox(error_state))
+			if (drawOutputComboBox())
+			{
+				// A change in settings has occurred, close (& open) audio stream
+				utility::ErrorState error_state;
 				restartAudioDevice(error_state);
+				mErrorMessage = error_state.toString();
+			}
 		}
 
 
@@ -147,19 +212,24 @@ namespace nap
 		{
 			utility::ErrorState error_state;
 				
-			if (drawInputComboBox(error_state))
+			if (drawInputComboBox())
+			{
+				// A change in settings has occurred, close (& open) audio stream
+				utility::ErrorState error_state;
 				restartAudioDevice(error_state);
+				mErrorMessage = error_state.toString();
+			}
 		}
 
 		
 		void AudioDeviceSettingsGui::drawErrors()
 		{
-			if (!mAudioService->isOpened())
-				ImGui::TextColored(mGuiService->getPalette().mHighlightColor4, mAudioService->getErrorMessage().c_str());
+			if (!mErrorMessage.empty())
+				ImGui::TextColored(mGuiService->getPalette().mHighlightColor4, mErrorMessage.c_str());
 		}
 
 		
-		bool AudioDeviceSettingsGui::drawInputComboBox(utility::ErrorState& errorState)
+		bool AudioDeviceSettingsGui::drawInputComboBox()
 		{
 			if (mDriverSelection < 0)
 			{
@@ -192,7 +262,7 @@ namespace nap
 		}
 		
 		
-		bool AudioDeviceSettingsGui::drawOutputComboBox(utility::ErrorState& errorState)
+		bool AudioDeviceSettingsGui::drawOutputComboBox()
 		{
 			if (mDriverSelection < 0)
 			{
@@ -217,12 +287,13 @@ namespace nap
 		}
 
 		
-		void AudioDeviceSettingsGui::restartAudioDevice(utility::ErrorState& errorState)
+		bool AudioDeviceSettingsGui::restartAudioDevice(utility::ErrorState& errorState)
 		{
 			if (mDriverSelection < 0 && mAudioService->isOpened() && mAudioService->isActive())
 			{
+				// No driver selected
 				mAudioService->stop(errorState);
-				return;
+				return true;
 			}
 			
 			auto settings = mAudioService->getDeviceSettings();
@@ -239,6 +310,7 @@ namespace nap
 			settings.mHostApi = mDrivers[mDriverSelection].mName;
 			settings.mOutputDevice = outputDevice != nullptr ? outputDevice->mName : "";
 			settings.mInputDevice = inputDevice != nullptr ? inputDevice->mName : "";
+			settings.mDisableInput = inputDevice == nullptr;
 			settings.mBufferSize = mBufferSizes[mBufferSizeIndex];
 			settings.mInternalBufferSize = mBufferSizes[mBufferSizeIndex];
 			if (mSupportedSampleRateIndex < 0)
@@ -253,9 +325,7 @@ namespace nap
 				settings.mSampleRate = mSampleRates[0]; // We assume here that 44.1kHz is almost always supported as a default
 
 			settings.mHostApi = mDriverSelection >= 0 ? mDrivers[mDriverSelection].mName : "";
-			settings.mOutputChannelCount = outputDevice != nullptr ? outputDevice->mChannelCount: 0;
-			settings.mInputChannelCount = inputDevice != nullptr ? inputDevice->mChannelCount : 0;
-			
+
 			if (mAudioService->isOpened())
 			{
 				if (mAudioService->isActive())
@@ -270,17 +340,30 @@ namespace nap
 
 			updateSupportedSampleRates(); // Call this while audio stream is stopped and closed.
 			if (mSupportedSampleRates.empty())
-				return;
+			{
+				errorState.fail("No supported sample rates found.");
+				return false;
+			}
 			if (!isSampleRateSupported(settings.mSampleRate))
 			{
 				mSupportedSampleRateIndex = 0;
 				settings.mSampleRate = mSupportedSampleRates[mSupportedSampleRateIndex];
 			}
 
-			if (mAudioService->openStream(settings, errorState))
-			{
-				mAudioService->start(errorState);
-			}
+			if (outputDevice == nullptr)
+				return true;
+
+			if (!mAudioService->openStream(settings, errorState))
+				return false;
+
+			if (!mAudioService->start(errorState))
+				return false;
+
+			if (mSettingGroup != nullptr)
+				writeToSettings();
+
+			return true;
+
 		}
 
 
@@ -292,29 +375,25 @@ namespace nap
 			if (mDriverSelection < 0)
 				return;
 
-			int inputDeviceIndex = -1;
-			int outputDeviceIndex = -1;
-			int inputChannelCount = 0;
-			int outputChannelCount = 0;
+			int inputDeviceID = -1;
+			int outputDeviceID = -1;
 
 			if (mInputDeviceSelection >= 0)
 			{
 				auto inputDevice = &mDrivers[mDriverSelection].mInputDevices[mInputDeviceSelection];
-				inputDeviceIndex = inputDevice->mIndex;
-				inputChannelCount = inputDevice->mChannelCount;
+				inputDeviceID = inputDevice->mID;
 			}
 
 			if (mOutputDeviceSelection >= 0)
 			{
 				auto outputDevice = &mDrivers[mDriverSelection].mOutputDevices[mOutputDeviceSelection];
-				outputDeviceIndex = outputDevice->mIndex;
-				outputChannelCount = outputDevice->mChannelCount;
+				outputDeviceID = outputDevice->mID;
 			}
 
 			assert(mSampleRates.size() == mSampleRateNames.size());
 			for (int i = 0; i < mSampleRates.size(); i++)
 			{
-				if (mAudioService->isFormatSupported(inputDeviceIndex, outputDeviceIndex, inputChannelCount, outputChannelCount, mSampleRates[i]))
+				if (mAudioService->isFormatSupported(inputDeviceID, outputDeviceID, mSampleRates[i]))
 				{
 					mSupportedSampleRates.push_back(mSampleRates[i]);
 					mSupportedSampleRateNames.push_back(mSampleRateNames[i]);
@@ -330,55 +409,92 @@ namespace nap
 		}
 
 
-		void AudioDeviceSettingsGui::pollAvailableDevices(DriverList &drivers)
+		void AudioDeviceSettingsGui::pollAvailableDevices(DriverList& drivers)
 		{
-			mDriverSelection = -1;
 			mInputDeviceSelection = -1;
 			mOutputDeviceSelection = -1;
 
-			for (auto hostApiIndex = 0; hostApiIndex < mAudioService->getHostApiCount(); ++hostApiIndex)
+			auto& driverInfo = drivers[mDriverSelection];
+			driverInfo.mInputDevices.clear();
+			driverInfo.mOutputDevices.clear();
+
+			auto devices = mAudioService->getDevices();
+			for (auto deviceIndex = 0; deviceIndex < devices.size(); deviceIndex++)
 			{
-				if (hostApiIndex == mAudioService->getCurrentHostApiIndex())
-					mDriverSelection = hostApiIndex;
-
-				DriverInfo driverInfo;
-				driverInfo.mIndex = hostApiIndex;
-				driverInfo.mName = mAudioService->getHostApiName(hostApiIndex);
-				auto devices = mAudioService->getDevices(hostApiIndex);
-				for (auto deviceIndex = 0; deviceIndex < devices.size(); deviceIndex++)
+				auto& device = devices[deviceIndex];
+				if (mHasInputs)
 				{
-					auto device = devices[deviceIndex];
-					if (mHasInputs)
+					DeviceInfo deviceInfo;
+					deviceInfo.mID = devices[deviceIndex].ID;
+					if (device.inputChannels > 0)
 					{
-						DeviceInfo deviceInfo;
-						deviceInfo.mIndex = mAudioService->getDeviceIndex(hostApiIndex, deviceIndex);
-						if (device->maxInputChannels > 0)
-						{
-							if (deviceInfo.mIndex == mAudioService->getCurrentInputDeviceIndex())
-								mInputDeviceSelection = driverInfo.mInputDevices.size();
+						if (deviceInfo.mID == mAudioService->getCurrentInputDeviceId())
+							mInputDeviceSelection = driverInfo.mInputDevices.size();
 
-							deviceInfo.mChannelCount = device->maxInputChannels;
-							deviceInfo.mName = device->name;
-							deviceInfo.mDisplayName = deviceInfo.mName + " (" + std::to_string(deviceInfo.mChannelCount) + " inputs)";
-							driverInfo.mInputDevices.push_back(deviceInfo);
-						}
-					}
-
-					if (device->maxOutputChannels > 0)
-					{
-						DeviceInfo deviceInfo;
-						deviceInfo.mIndex = mAudioService->getDeviceIndex(hostApiIndex, deviceIndex);
-						if (deviceInfo.mIndex == mAudioService->getCurrentOutputDeviceIndex())
-							mOutputDeviceSelection = driverInfo.mOutputDevices.size();
-
-						deviceInfo.mChannelCount = device->maxOutputChannels;
-						deviceInfo.mName = device->name;
-						deviceInfo.mDisplayName = deviceInfo.mName + " (" + std::to_string(deviceInfo.mChannelCount) + " outputs)";
-						driverInfo.mOutputDevices.push_back(deviceInfo);
+						deviceInfo.mChannelCount = device.inputChannels;
+						deviceInfo.mName = device.name;
+						deviceInfo.mDisplayName = sanitizeDeviceName(device.name) + " (" + std::to_string(deviceInfo.mChannelCount) + " inputs)";
+						driverInfo.mInputDevices.push_back(deviceInfo);
 					}
 				}
-				drivers.push_back(driverInfo);
+
+				if (device.outputChannels > 0)
+				{
+					DeviceInfo deviceInfo;
+					deviceInfo.mID = devices[deviceIndex].ID;
+					if (deviceInfo.mID == mAudioService->getCurrentOutputDeviceId())
+						mOutputDeviceSelection = driverInfo.mOutputDevices.size();
+
+					deviceInfo.mChannelCount = device.outputChannels;
+					deviceInfo.mName = device.name;
+					deviceInfo.mDisplayName = sanitizeDeviceName(device.name) + " (" + std::to_string(deviceInfo.mChannelCount) + " outputs)";
+					driverInfo.mOutputDevices.push_back(deviceInfo);
+				}
 			}
+		}
+
+
+		void AudioDeviceSettingsGui::onAvailableDevicesChanged(RtAudioService&)
+		{
+			pollAvailableDevices(mDrivers);
+		}
+
+
+		void AudioDeviceSettingsGui::readFromSettings(AudioDeviceSettings& settings)
+		{
+			auto hostApi = mSettingGroup->get<std::string>(mHostApiSetting);
+			if (hostApi != nullptr)
+				settings.mHostApi = hostApi->mValue;
+
+			auto inputDevice = mSettingGroup->get<std::string>(mInputDeviceSetting);
+			if (inputDevice != nullptr)
+				settings.mInputDevice = inputDevice->mValue;
+
+			auto outputDevice = mSettingGroup->get<std::string>(mOutputDeviceSetting);
+			if (outputDevice != nullptr)
+				settings.mOutputDevice = outputDevice->mValue;
+
+			auto bufferSize = mSettingGroup->get<int>(mBufferSizeSetting);
+			if (bufferSize != nullptr)
+			{
+				settings.mBufferSize = bufferSize->mValue;
+				settings.mInternalBufferSize = bufferSize->mValue;
+			}
+
+			auto sampleRate = mSettingGroup->get<int>(mSampleRateSetting);
+			if (sampleRate != nullptr)
+				settings.mSampleRate = sampleRate->mValue;
+		}
+
+
+		void AudioDeviceSettingsGui::writeToSettings()
+		{
+			auto& driver = mDrivers[mDriverSelection];
+			mSettingGroup->getOrCreate<std::string>(mHostApiSetting, "")->mValue = driver.mName;
+			mSettingGroup->getOrCreate<std::string>(mInputDeviceSetting, "")->mValue = mInputDeviceSelection >= 0 ? driver.mInputDevices[mInputDeviceSelection].mName : "";
+			mSettingGroup->getOrCreate<std::string>(mOutputDeviceSetting, "")->mValue = mOutputDeviceSelection >= 0 ? driver.mOutputDevices[mOutputDeviceSelection].mName : "";
+			mSettingGroup->getOrCreate<int>(mBufferSizeSetting, 0)->mValue = mBufferSizeIndex >= 0 ? mBufferSizes[mBufferSizeIndex] : 0;
+			mSettingGroup->getOrCreate<int>(mSampleRateSetting, 0)->mValue = mSupportedSampleRateIndex >= 0 ? mSupportedSampleRates[mSupportedSampleRateIndex] : 0;
 		}
 
 

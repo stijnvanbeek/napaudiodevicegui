@@ -3,7 +3,9 @@
     "mID": "ModuleInfo",
     "RequiredModules": [
         "napgui",
-        "napportaudio"
+        "napimgui",
+        "naprtaudio",
+        "napsettings"
     ],
     "WindowsDllSearchPaths": []
 }

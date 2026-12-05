@@ -4,10 +4,9 @@
 
 #pragma once
 
-#include <map>
-
 #include <Gui/Gui.h>
-#include <audio/service/portaudioservice.h>
+#include <rtaudioservice.h>
+#include <SettingsFile.h>
 
 namespace nap
 {
@@ -25,6 +24,14 @@ namespace nap
         public:
             bool mShowInputs = true; ///< Property: 'ShowInputs' Indicates whether to show and control the input device as well
         	bool mShowCPULoad = true; ///< Property: 'ShowCPUUsage'
+
+            ResourcePtr<SettingsFile> mSettingsFile; ///< Property: 'SettingsFile' Link to settings file
+            std::string mSettingsName = "AudioDeviceSettings"; ///< Property: 'SettingsName' Name of the settings group in the settings file
+            std::string mHostApiSetting = "HostApi"; ///< Property: 'HostApiSetting' Name of the host api setting
+            std::string mInputDeviceSetting = "InputDevice"; ///< Property: 'InputDeviceSetting' Name of the input device setting
+            std::string mOutputDeviceSetting = "OutputDevice"; ///< Property: 'OutputDeviceSetting' Name of the output device setting
+            std::string mBufferSizeSetting = "BufferSize"; ///< Property: 'BufferSizeSetting' Name of the buffer size setting
+            std::string mSampleRateSetting = "SampleRate"; ///< Property: 'SampleRateSetting' Name of the sample rate setting
 
             /**
              * Constructor
@@ -57,7 +64,7 @@ namespace nap
 			 * Draws error messages.
 			 */
 			void drawErrors();
-			
+
         private:
             // Inherited from gui::Gui
             void draw() override;
@@ -65,7 +72,7 @@ namespace nap
         	// Cached information about an available input or output device.
             struct DeviceInfo
             {
-                int mIndex = -1;				// Index local to the host API
+                int mID = -1;					// ID of the device in RtAudio
                 std::string mName = "";			// Name of the device as used by port audio for identification
 				std::string mDisplayName = "";	// Display name of the device in the GUI
                 int mChannelCount = 0;			// Number of available audio channels
@@ -74,7 +81,7 @@ namespace nap
         	// Cached information about an available driver (aka host API)
             struct DriverInfo
             {
-            	int mIndex = -1;						// Index of the host API in portaudio
+            	RtAudio::Api mApi;						// RtAudio Api id
                 std::string mName = "";					// Name of the host API used by portaudio
                 std::vector<DeviceInfo> mInputDevices;	// List of available input devices
                 std::vector<DeviceInfo> mOutputDevices;	// Lis of available output devices
@@ -86,17 +93,17 @@ namespace nap
 			/**
 			 * Draws the input combo box. Returns whether it has changed.
 			 */
-			bool drawInputComboBox(utility::ErrorState& errorState);
+			bool drawInputComboBox();
 			
 			/**
 			 * Draws the output combo box. Returns whether it has changed.
 			 */
-			bool drawOutputComboBox(utility::ErrorState& errorState);
+			bool drawOutputComboBox();
 			
 			/**
 			 * Restarts audio device. Called by draw functions after a settings change.
 			 */
-			void restartAudioDevice(utility::ErrorState& errorState);
+			bool restartAudioDevice(utility::ErrorState& errorState);
 
         	// Polls which samplerates are supported with the currently selected driver and input and output devices.
         	void updateSupportedSampleRates();
@@ -104,11 +111,26 @@ namespace nap
         	// Checks if the given samplerate is among the samplerates resulting from te last call to updateSupportedSampleRates()
         	bool isSampleRateSupported(int sampleRate) const;
 
-        	// Reinitializes mDrivers list
-        	// Also updates mDriverSelection, mInputDeviceSelection and mOutputDeviceSelection to point to current devices used by portaudio.
+        	// Reinitializes mDrivers list for selected api
+        	// Also updates mDriverSelection, mInputDeviceSelection and mOutputDeviceSelection to point to current devices used by rtaudio.
         	void pollAvailableDevices(DriverList& drivers);
+
+        	/**
+			 * Reads audio device settings from the setting file's group.
+			 * @param settings The audio device settings to populate.
+			 */
+        	void readFromSettings(AudioDeviceSettings& settings);
+
+        	/**
+			 * Writes current audio device settings to the setting file's group.
+			 * @param group The setting group to write to.
+			 */
+        	void writeToSettings();
+
+        	Slot<RtAudioService&> mAvailableDevicesChangedSlot = { this, &AudioDeviceSettingsGui::onAvailableDevicesChanged };
+        	void onAvailableDevicesChanged(RtAudioService&);
 			
-	        PortAudioService* mAudioService = nullptr;
+	        RtAudioService* mAudioService = nullptr;
             IMGuiService* mGuiService = nullptr;
 
             int mDriverSelection = 0;			// Current driver selection, can be -1 if no driver is selected
@@ -132,6 +154,10 @@ namespace nap
             DriverList mDrivers;
 
             bool mHasInputs = true;
+
+        	SettingGroup* mSettingGroup = nullptr;
+
+        	std::string mErrorMessage;
         };
 
     }
